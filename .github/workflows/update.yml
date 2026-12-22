@@ -1,0 +1,35 @@
+name: Update SG CTA Index
+
+on:
+  schedule:
+    # Times are UTC: 12:17 and 18:17 in New York in winter, an hour later in summer.
+    - cron: "17 17,23 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-sg-cta-index
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Fetch the latest returns
+        run: python3 main.py
+
+      - name: Commit if there is a new data point
+        run: |
+          git add data/sg_cta_index.csv
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Add SG CTA Index data for $(tail -n 1 data/sg_cta_index.csv | cut -d, -f1)"
+          git push

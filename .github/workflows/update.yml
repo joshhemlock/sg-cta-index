@@ -18,18 +18,22 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The newest commit, even if this run was queued behind another one.
+          ref: ${{ github.ref_name }}
 
       - name: Fetch the latest returns
+        id: fetch
         run: python3 main.py
 
-      - name: Commit if there is a new data point
+      - name: Commit the new data point
+        if: steps.fetch.outputs.added
+        env:
+          TRADE_DATE: ${{ steps.fetch.outputs.added }}
         run: |
-          git add data/sg_cta_index.csv
-          if git diff --cached --quiet; then
-            echo "Nothing to commit"
-            exit 0
-          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "Add SG CTA Index data for $(tail -n 1 data/sg_cta_index.csv | cut -d, -f1)"
-          git push
+          git add data/sg_cta_index.csv
+          git commit -m "Add SG CTA Index data for $TRADE_DATE"
+          # If someone else pushed in the meantime, put this commit on top of theirs.
+          git push || { git pull --rebase && git push; }

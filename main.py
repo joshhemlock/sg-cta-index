@@ -24,7 +24,8 @@ FEED_URL = "https://cib.societegenerale.com/fileadmin/indices_feeds/CTA.xml"
 CSV_PATH = Path(__file__).resolve().parent / "data" / "sg_cta_index.csv"
 FIELDS = ["trade_date", "mtd_pct", "ytd_pct"]
 ATTEMPTS = 3
-MAX_AGE = timedelta(days=31)
+MAX_NEW_AGE = timedelta(days=31)  # an older new date is a typo, such as the wrong year
+STALE_AFTER = timedelta(days=14)  # normal lag is about a week, more around holidays
 
 Row = dict[str, str]
 
@@ -68,13 +69,14 @@ def fetch_latest() -> Row:
 
 
 def normalize_date(text: str) -> str:
-    # Excel in US format rewrites 2026-12-16 as 12/16/2026 or 12/16/26 on saving.
-    for date_format in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y"):
-        try:
-            return datetime.strptime(text.strip(), date_format).date().isoformat()
-        except ValueError:
-            continue
-    raise ValueError(f"Unrecognized trade_date in {CSV_PATH.name}: {text!r}")
+    # Never guess at slash dates: 05/01/2027 is January 5 or May 1 depending on the
+    # settings of the program that saved the file.
+    try:
+        return datetime.strptime(text.strip(), "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        raise ValueError(
+            f"{CSV_PATH.name} needs dates like 2026-12-16, but has {text!r}"
+        ) from None
 
 
 def read_csv() -> tuple[list[str], list[Row]]:
@@ -84,7 +86,7 @@ def read_csv() -> tuple[list[str], list[Row]]:
     with CSV_PATH.open(newline="", encoding="utf-8-sig") as file:  # -sig: Excel's BOM
         reader = csv.DictReader(file)
         columns = list(reader.fieldnames or FIELDS)
-        rows = list(reader)
+        rows = [row for row in reader if any(row.values())]  # Excel can leave ",,"
     missing = [field for field in FIELDS if field not in columns]
     if missing:
         raise ValueError(f"{CSV_PATH.name} is missing columns: {', '.join(missing)}")
@@ -113,14 +115,12 @@ def same_returns(a: Row, b: Row) -> bool:
     )
 
 
-def check_plausible(trade_date: str) -> None:
-    """Reject a new date that can only be a typo, such as the wrong year."""
-    today = datetime.now(timezone.utc).date()
-    if not today - MAX_AGE <= date.fromisoformat(trade_date) <= today:
-        raise ValueError(f"Feed has an implausible new trade date: {trade_date}")
+def age(trade_date: str) -> timedelta:
+    return datetime.now(timezone.utc).date() - date.fromisoformat(trade_date)
 
 
 def main() -> None:
+    """Add the latest returns if they are new. Raise if anything needs a look."""
     latest = fetch_latest()
     trade_date = latest["trade_date"]
     summary = "{trade_date}: MTD {mtd_pct}%, YTD {ytd_pct}%".format(**latest)
@@ -128,25 +128,28 @@ def main() -> None:
 
     recorded = next((row for row in rows if row["trade_date"] == trade_date), None)
     if recorded is None:
-        check_plausible(trade_date)
+        if not timedelta(0) <= age(trade_date) <= MAX_NEW_AGE:
+            raise ValueError(f"Feed has an implausible new trade date: {trade_date}")
         write_csv(columns, sorted([*rows, latest], key=lambda row: row["trade_date"]))
         print(f"Added {summary}")
-        # Tells the workflow that there is something to commit, and for which date.
+        # Gives the workflow the date for its commit title.
         if output := os.environ.get("GITHUB_OUTPUT"):
             with open(output, "a", encoding="utf-8") as file:
                 file.write(f"added={trade_date}\n")
-    elif same_returns(recorded, latest):
-        print(f"No new data. Latest is still {summary}")
-    else:
-        # "::warning::" shows up as a notice on the GitHub Actions run page.
-        print(
-            f"::warning::Feed now shows {summary}, but the CSV has "
-            f"MTD {recorded['mtd_pct']}%, YTD {recorded['ytd_pct']}%. CSV left unchanged."
+    elif not same_returns(recorded, latest):
+        raise ValueError(
+            f"Feed now shows {summary}, but {CSV_PATH.name} has "
+            f"MTD {recorded['mtd_pct']}%, YTD {recorded['ytd_pct']}%. Left unchanged."
         )
+    elif age(trade_date) > STALE_AFTER:
+        raise ValueError(f"Feed may have stopped updating. Latest is still {summary}")
+    else:
+        print(f"No new data. Latest is still {summary}")
 
 
 if __name__ == "__main__":
     try:
         main()
     except (OSError, HTTPException, ValueError) as error:
+        # A failed run is what makes GitHub send an email; "::error::" labels it there.
         sys.exit(f"::error::{error}")

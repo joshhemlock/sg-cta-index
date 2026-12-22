@@ -22,18 +22,19 @@ jobs:
           # The newest commit, even if this run was queued behind another one.
           ref: ${{ github.ref_name }}
 
-      - name: Fetch the latest returns
-        id: fetch
-        run: python3 main.py
-
-      - name: Commit the new data point
-        if: steps.fetch.outputs.added
-        env:
-          TRADE_DATE: ${{ steps.fetch.outputs.added }}
+      - name: Record the latest returns
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/sg_cta_index.csv
-          git commit -m "Add SG CTA Index data for $TRADE_DATE"
-          # If someone else pushed in the meantime, put this commit on top of theirs.
-          git push || { git pull --rebase && git push; }
+          for attempt in 1 2 3; do
+            python3 main.py
+            git add data/sg_cta_index.csv
+            if git diff --cached --quiet; then exit 0; fi
+            added=$(sed -n 's/^added=//p' "$GITHUB_OUTPUT" | tail -n 1)
+            git commit -m "Add SG CTA Index data for $added"
+            if git push; then exit 0; fi
+            # Someone else pushed during this run: start again from their version.
+            git fetch origin "$GITHUB_REF_NAME"
+            git reset --hard FETCH_HEAD
+          done
+          exit 1
